@@ -3,13 +3,14 @@
 
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, TextView } from "gpui-base";
-import { agents, terminals, panes, focused, spaces, run, theme, shared, setShared, setAgentOrder, settings, openOverlay, closeOverlay, props, window, layout, appHome, exec, readTextFile, writeTextFile, nextCommand, hc, knownAgents, checking } from "herdr";
+import { agents, terminals, panes, focused, spaces, machines, run, theme, shared, setShared, setAgentOrder, settings, openOverlay, closeOverlay, props, window, layout, appHome, exec, readTextFile, writeTextFile, nextCommand, hc, knownAgents, checking } from "herdr";
 import { figureFor, load } from "./figures.js";
 import { agentOf, speciesOf, duckWidth, duckMood, mood, DUCK_CENTER, IDLE_SNOOZE, IDLE_URGE } from "./duck.js";
 import { scene, sceneLayout, yHorizon } from "./scene.js";
 import { Editor } from "./editor.js";
 import { checkPixelHqUpdate, executePixelHqUpdate, getPixelHqChangelog, readInstalledRelease, restorePixelHqUpdate } from "./updater.js";
 import { snapshot, clashes, hire, agentTaskArgv } from "./crew.js";
+import { spaceOf, lineName, stationLabel, officeByOf, officeOf, inOffice, seatOrder, lineOffline } from "./office.js";
 
 // The figure editor, as a dialog; `space` opens it on that space's pick.
 const openFigures = (space) => openOverlay({ mod: "company-agents", kind: "dialog", frame: "none", width: 860, height: 640, props: { figures: true, ...(space ? { space } : {}) } });
@@ -44,6 +45,9 @@ function toggleSidebar() {
   setShared("sidebar.collapsed", !narrow());
   run("layout.resize", { id: "sidebar", px: narrow() ? (shared("sidebar.width") ?? 268) : window()?.platform === "macos" ? 76 : 44 });
 }
+
+// Station colors as the metro draws them (company-spaces keeps the same map).
+const STATION_MARK = { ansi6: "#22a99a", ansi3: "#e3814f", ansi4: "#5b8def", ansi5: "#8b7cf6", ansi2: "#3fae6a", ansi1: "#d9649a" };
 
 const clean = (s) => (s ?? "").replace(/^[^\p{L}\p{N}]+/u, "").trim();
 
@@ -1580,9 +1584,6 @@ export default class Agents extends View {
     const live = new Set(list.map((a) => a.address));
     for (const s of [...this.settled]) if (!live.has(s)) { this.settled.delete(s); settleDirty = true; }
     if (settleDirty) { try { localStorage.setItem("settled", JSON.stringify([...this.settled])); } catch { /* storage full: retry next render */ } }
-    const settledCount = list.filter((a) => this.settled.has(a.address)).length;
-    const settledBySpace = new Map();
-    for (const a of list) if (this.settled.has(a.address)) settledBySpace.set(a.space, (settledBySpace.get(a.space) ?? 0) + 1);
     list = list.filter((a) => !this.settled.has(a.address));
     this.listed = new Map(list.map((a) => [a.address, a.status]));
     const all = terminals();
@@ -1596,14 +1597,34 @@ export default class Agents extends View {
     // it, it gets no row of its own, unless it's pinned.
     const nested = new Set(collapsed ? [] : list.flatMap((a) => this.tree(all, a.address).map((s) => s.t.address)));
     list = list.filter((a) => a.pinned || !nested.has(a.address));
-    // Each floor is its own office: only the agents of the shown space sit here,
-    // unless the user toggles All Spaces in the header or the layout passes { "allSpaces": true }.
+    // The office is a line (one machine): every agent on the active space's machine sits here, and each desk
+    // names its station. The layout can pass { "officeBy": "station" } for one office per space. The All lines
+    // toggle in the header (or { "allSpaces": true } in the layout) seats everyone.
     const allSpacesPref = shared("pixel-hq.allSpaces");
     const allSpaces = typeof allSpacesPref === "boolean" ? allSpacesPref : props()?.allSpaces === true;
     const toggleAllSpaces = () => setShared("pixel-hq.allSpaces", !allSpaces);
-    const activeId = allSpaces ? null : spaces().find((x) => x.active)?.id;
-    const settledFloor = activeId ? (settledBySpace.get(activeId) ?? 0) : settledCount;
-    if (activeId) list = list.filter((a) => a.space === activeId);
+    const officeBy = officeByOf(props());
+    const byLine = officeBy === "line";
+    const spaceList = spaces();
+    const office = officeOf(spaceList, { officeBy, all: allSpaces });
+    const settledHere = everyone.filter((a) => this.settled.has(a.address) && inOffice(a, spaceList, office)).map((a) => a.address);
+    const settledFloor = settledHere.length;
+    // The settled chip brings back this office's settled staff.
+    const bringBack = (cx) => {
+      for (const addr of settledHere) this.settled.delete(addr);
+      try { localStorage.setItem("settled", JSON.stringify([...this.settled])); } catch { /* storage disabled: next render retries */ }
+      cx.notify();
+    };
+    list = list.filter((a) => inOffice(a, spaceList, office));
+    const offline = office.kind === "line" && lineOffline(office.line, machines?.() ?? []);
+    // Desks name their station whenever the office can hold more than one.
+    const showStation = office.kind !== "station";
+    const spaceColors = shared("space.colors") ?? {};
+    const stationOf = (a) => {
+      const sp = spaceOf(a, spaceList);
+      const c = sp ? spaceColors[sp.id] : null;
+      return { name: stationLabel(sp) || a.space_name || "", folder: sp?.folder ?? "", color: c ? (c.startsWith("#") ? c : (STATION_MARK[c] ?? t[c] ?? null)) : null };
+    };
     const tabCounts = new Map();
     for (const a of list) tabCounts.set(a.tab, (tabCounts.get(a.tab) ?? 0) + 1);
     const byPriority = sort.id === "priority";
@@ -1827,7 +1848,7 @@ export default class Agents extends View {
     const withBranch = list.some((a) => paneBy.get(a.pane)?.branch);
     const withVitals = list.some((a) => contextOf.get(a.address));
     const plan = (sc, extraVitals) => {
-      const P = Math.round(46 * sc), pw = duckWidth(P), cw = Math.max(pw + Math.round(24 * sc), 76), ch = P + Math.round(28 * sc) + 26 + (withBranch ? 15 : 0) + extraVitals;
+      const P = Math.round(46 * sc), pw = duckWidth(P), cw = Math.max(pw + Math.round(24 * sc), 76), ch = P + Math.round(28 * sc) + 26 + (withBranch ? 15 : 0) + (showStation ? 13 : 0) + extraVitals;
       return { sc, P, pw, cw, ch, cols: Math.max(1, Math.floor((sz.width - 8) / cw)), rows: Math.max(1, Math.floor((sz.height - fieldTop - 4) / ch)) };
     };
     const scales = [1, 0.9, 0.8, 0.7, 0.6, 0.5, 0.42];
@@ -1843,7 +1864,7 @@ export default class Agents extends View {
       this.drag = null;
       if (!d.moved) {
         const clicked = list.find((x) => x.address === d.addr);
-        const otherSpace = Boolean(allSpaces && clicked && clicked.space !== focused()?.space);
+        const otherSpace = Boolean(clicked && clicked.space !== focused()?.space);
         const isLongIdle = clicked?.status === "idle" && this.waitOf(clicked.address, clicked.status, now) >= IDLE_SNOOZE;
         if (isLongIdle) this.nudge(clicked, cx, otherSpace);
         else if (otherSpace) run("agent.focus", { terminal: clicked.address });
@@ -1859,7 +1880,8 @@ export default class Agents extends View {
     this.firstHit = q ? hits[0]?.pane ?? null : null;
     const breakers = list.filter((x) => x.status === "idle" && !x.focused && this.waitOf(x.address, x.status, now) < IDLE_SNOOZE).map((x) => x.address);
     this.breakerList = breakers;
-    const stable = list.map((x) => x.address).sort((x, y) => x.localeCompare(y, undefined, { numeric: true }));
+    // In a line office desks of one station sit together (unless sorted by priority); hand-placed desks still win.
+    const stable = seatOrder(list, spaceList, showStation && !byPriority);
     const seated = list.slice(0, pick.cols * pick.rows);
     const shownSet = new Set(seated.map((x) => x.address));
     const order = stable.filter((x) => shownSet.has(x));
@@ -2058,12 +2080,19 @@ export default class Agents extends View {
         })
         .on_mouse_up("left", (_e, cx) => endDrag(cx))
         .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); openFigures(a.space_name); })
-        .tooltip(`${a.program?.name ?? ""} · ${isUrge ? `idle for ${duration(waited)} · click to focus` : isSnooze ? `snoozing (${duration(waited)}) · click to focus` : a.status} · ${text}${allSpaces && a.space_name && text !== a.space_name ? ` [${a.space_name}]` : ""}${branch ? ` · ${branch}` : ""}${clTip ? ` · ${clTip}` : ""}${ctx ? ` · ${vitalsTip(ctx)}` : ""}${act.interns.length ? ` · ${act.interns.length} sub-agent${act.interns.length > 1 ? "s" : ""}` : ""}${act.jobs ? ` · ${act.jobs} shell job${act.jobs > 1 ? "s" : ""}${act.long ? ` (${act.long} over a minute)` : ""}` : ""} · drag to move`)
+        .tooltip(`${a.program?.name ?? ""} · ${isUrge ? `idle for ${duration(waited)} · click to focus` : isSnooze ? `snoozing (${duration(waited)}) · click to focus` : a.status} · ${text}${showStation && a.space_name && text !== a.space_name ? ` [${a.space_name}]` : ""}${branch ? ` · ${branch}` : ""}${clTip ? ` · ${clTip}` : ""}${ctx ? ` · ${vitalsTip(ctx)}` : ""}${act.interns.length ? ` · ${act.interns.length} sub-agent${act.interns.length > 1 ? "s" : ""}` : ""}${act.jobs ? ` · ${act.jobs} shell job${act.jobs > 1 ? "s" : ""}${act.long ? ` (${act.long} over a minute)` : ""}` : ""} · drag to move`)
         .child(seat)
         .child(div().mt(6).max_w(Math.max(petW + 22, cellW - 4)).px(5).h(15).flex().items_center()
           .bg(this.hint?.addr === a.address ? "#cba6f7" : cl ? (cl.kind === "file" ? "#ff5370" : "#f9b84a") : a.focused || (q && hitOf(a)) ? "#f9e2af" : hot ? "#f38ba8" : isUrge ? "#fab387" : isSnooze ? "#45475a" : "#0f111acc")
           .text_size(10.5).text_color(this.hint?.addr === a.address ? "#1e1233" : cl ? "#2a0f16" : a.focused || (q && hitOf(a)) ? "#2a1a14" : isUrge ? "#1e1e2e" : isSnooze ? "#cdd6f4" : "#ffffff").truncate()
           .child(this.hint?.addr === a.address ? this.hint.text : cl ? clText : `${text}${when && cellW >= 90 ? (isUrge ? ` · idle ${duration(waited)} ⏰` : isSnooze ? ` · zzz ${duration(waited)}` : ` · ${duration(waited)}`) : ""}`))
+        .when(showStation, (el) => {
+          const st = stationOf(a);
+          return el.child(div().id(`station-${a.address}`).mt(2).max_w(Math.max(petW + 22, cellW - 4)).h(11).flex().items_center().gap(3).text_size(9.5)
+            .when(Boolean(st.folder), (el) => el.tooltip(st.folder))
+            .child(div().w(6).h(6).flex_none().bg(st.color ?? t.dim))
+            .child(div().min_w(0).truncate().font_family(monoF).text_color(st.color ?? t.dim).child(st.name || "—")));
+        })
         .when(Boolean(branch) || Boolean(modelTxt), (el) => el.child(h_flex().mt(2).gap(3).items_center().max_w(Math.max(petW + 22, cellW - 4)).text_size(9.5)
           .when(Boolean(branch), (el) => el
             .child(div().relative().w(8).h(10).flex_none().children([[0, 0, 2, 2], [0, 8, 2, 2], [5, 2, 2, 2], [0, 2, 1, 6], [1, 4, 5, 1]].map(([x, y, w, h]) => div().absolute().left(x).top(y).w(w).h(h).bg("#89b4fa"))))
@@ -2159,8 +2188,10 @@ export default class Agents extends View {
             })
         );
       })
-      .when(list.length === 0 && settledFloor === 0, (el) => el.child(div().absolute().left(12).top(sz.height * 0.5).w(sz.width - 24).px(8).py(6).bg("#0f111acc").border_1().border_color("#313244").text_size(12).text_color("#ffffff").child("No staff on this floor yet. Hire one with the + above, or start an agent in this space.")))
-      .when(list.length === 0 && settledFloor > 0, (el) => el.child(div().absolute().left(12).top(sz.height * 0.5).w(sz.width - 24).px(8).py(6).bg("#0f111acc").border_1().border_color("#313244").text_size(12).text_color("#a6e3a1").child("Everyone shipped has clocked out. Click the ✓ settled chip in the corner to bring them back.")))
+      .when(offline, (el) => el.child(div().absolute().left(0).top(0).w(sz.width).h(sz.height).bg("#05060ccc")))
+      .when(offline && list.length === 0, (el) => el.child(div().absolute().left(12).top(sz.height * 0.5).w(sz.width - 24).px(8).py(6).bg("#0f111acc").border_1().border_color("#45475a").text_size(12).text_color("#a6adc8").child(`${lineName(office.line)} offline · reconnecting…`)))
+      .when(!offline && list.length === 0 && settledFloor === 0, (el) => el.child(div().absolute().left(12).top(sz.height * 0.5).w(sz.width - 24).px(8).py(6).bg("#0f111acc").border_1().border_color("#313244").text_size(12).text_color("#ffffff").child(office.kind === "line" ? "No staff on this line yet. Hire one with the + above, or start an agent on this machine." : "No staff on this floor yet. Hire one with the + above, or start an agent in this space.")))
+      .when(!offline && list.length === 0 && settledFloor > 0, (el) => el.child(div().absolute().left(12).top(sz.height * 0.5).w(sz.width - 24).px(8).py(6).bg("#0f111acc").border_1().border_color("#313244").text_size(12).text_color("#a6e3a1").child("Everyone shipped has clocked out. Click the ✓ settled chip in the corner to bring them back.")))
       .when(hidden > 0, (el) => el.child(div().absolute().right(8).top(horizon + 6).px(8).py(3).bg("#11111bdd").border_1().border_color("#45475a").text_size(11).text_color("#cdd6f4").child(`+${hidden} more · narrow the panel to list all`)))
       .children(links)
       .children(this.drag?.moved ? [...pets.filter((_, i) => seated[i].address !== this.drag.addr), ...pets.filter((_, i) => seated[i].address === this.drag.addr)] : pets)
@@ -2169,10 +2200,10 @@ export default class Agents extends View {
           .on_mouse_down("left", (_e, cx) => cx.stop_propagation());
         return el.child(box.cursor_pointer().on_click((_e, cx) => { this.notice = null; cx.notify(); }).child(this.notice));
       })
-      .when(settledCount > 0, (el) => el.child(div().id("settled-undo").absolute().right(8).top(this.notice ? horizon + 84 : horizon + 6).px(8).py(3).bg("#11111bdd").border_1().border_color("#45475a").text_size(11).text_color("#a6e3a1").cursor_pointer()
-        .tooltip("Bring settled staff back on every floor")
-        .on_click((_e, cx) => { this.settled.clear(); try { localStorage.removeItem("settled"); } catch { /* storage disabled: next render retries */ } cx.notify(); })
-        .child(`✓ ${settledCount} settled`)));
+      .when(settledFloor > 0, (el) => el.child(div().id("settled-undo").absolute().right(8).top(this.notice ? horizon + 84 : horizon + 6).px(8).py(3).bg("#11111bdd").border_1().border_color("#45475a").text_size(11).text_color("#a6e3a1").cursor_pointer()
+        .tooltip(office.kind === "line" ? "Bring settled staff back on this line" : office.kind === "all" ? "Bring settled staff back everywhere" : "Bring settled staff back on this floor")
+        .on_click((_e, cx) => bringBack(cx))
+        .child(`✓ ${settledFloor} settled`)));
 
     // Pixel UI: notched 2px frames, a hard bottom shadow, a mono caps title and a hand-drawn magnifier.
     const frame = (bc, bg) => [
@@ -2223,7 +2254,7 @@ export default class Agents extends View {
             .children(frame("#45475a", "#181825"))
             .child(h_flex().size_full().px(8).gap(6).items_center().justify_between()
               .child(h_flex().min_w(0).gap(6).items_center().child(corgi)
-                .child(div().min_w(0).truncate().font_family(mono).font_bold().text_size(10).text_color("#89b4fa").child(allSpaces ? `ALL SPACES · ${list.length}` : "ENGINEERING FLOOR")))
+                .child(div().min_w(0).truncate().font_family(mono).font_bold().text_size(10).text_color("#89b4fa").child(allSpaces ? `${byLine ? "ALL LINES" : "ALL SPACES"} · ${list.length}` : office.kind === "line" ? lineName(office.line) : "ENGINEERING FLOOR")))
               .child(h_flex().gap(7).items_center().flex_none()
                 .when(blockedAll.length > 0, (el) => el.child(div().id("ag-needs-you").relative().w(14).h(14).flex_none().cursor_pointer()
                   .tooltip(`${blockedAll.length} ${blockedAll.length === 1 ? "agent needs" : "agents need"} you · open the list`)
@@ -2236,7 +2267,9 @@ export default class Agents extends View {
                   .tooltip("Hire staff: a new agent in its own git worktree")
                   .on_click((_e, cx) => this.openHire(cx))
                   .children([[5, 1, 4, 12], [1, 5, 12, 4]].map(([x, y, w, h]) => div().absolute().left(x).top(y).w(w).h(h).bg(this.hiring.open ? "#f9e2af" : "#89b4fa"))))
-                .child(allSpacesToggle("ag-all-spaces", 12, allSpaces ? "All spaces: ON (showing every floor) · click for active space" : "All spaces: OFF (active floor only) · click to show all spaces"))
+                .child(allSpacesToggle("ag-all-spaces", 12, byLine
+                  ? (allSpaces ? "All lines: ON (every machine) · click for the active line" : "All lines: OFF (active line only) · click to show every machine")
+                  : (allSpaces ? "All spaces: ON (showing every floor) · click for active space" : "All spaces: OFF (active floor only) · click to show all spaces")))
                 .child(div()
                   .id("ag-figures")
                   .text_color(t.dim)
@@ -2285,10 +2318,10 @@ export default class Agents extends View {
             .child(div().id("staff-clear").flex_none().px(4).text_size(14).font_family(mono).text_color(t.dim).cursor_pointer().hover((s) => s.text_color(t.foreground))
               .on_click((_e, cx) => { this.searchInput.set_value(""); this.query = ""; cx.notify(); }).child("×"))))))
       .child(collapsed ? v_flex().id("ag-list").flex_1().min_h(0).px(0).overflow_y_scrollbar().mode("always").children(rows) : farm)
-      .when(collapsed && settledCount > 0, (el) => el.child(h_flex().h(22).px(6).items_center().child(div().id("settled-undo-rail").px(6).h(17).flex().items_center().border_1().border_color("#a6e3a155").bg("#a6e3a122").text_size(10).text_color("#a6e3a1").cursor_pointer()
-        .tooltip("Bring settled staff back on every floor")
-        .on_click((_e, cx) => { this.settled.clear(); try { localStorage.removeItem("settled"); } catch { /* storage disabled: next render retries */ } cx.notify(); })
-        .child(`✓ ${settledCount} settled`))))
+      .when(collapsed && settledFloor > 0, (el) => el.child(h_flex().h(22).px(6).items_center().child(div().id("settled-undo-rail").px(6).h(17).flex().items_center().border_1().border_color("#a6e3a155").bg("#a6e3a122").text_size(10).text_color("#a6e3a1").cursor_pointer()
+        .tooltip(office.kind === "line" ? "Bring settled staff back on this line" : office.kind === "all" ? "Bring settled staff back everywhere" : "Bring settled staff back on this floor")
+        .on_click((_e, cx) => bringBack(cx))
+        .child(`✓ ${settledFloor} settled`))))
       .when(collapsed, (el) =>
         el.child(
           h_flex()
@@ -2296,7 +2329,7 @@ export default class Agents extends View {
             .px(4)
             .items_center()
             .justify_around()
-            .child(allSpacesToggle("ag-all-spaces-rail", 10, allSpaces ? "All spaces: ON · click for active space" : "All spaces: OFF · click for all spaces"))
+            .child(allSpacesToggle("ag-all-spaces-rail", 10, byLine ? (allSpaces ? "All lines: ON · click for the active line" : "All lines: OFF · click for every machine") : (allSpaces ? "All spaces: ON · click for active space" : "All spaces: OFF · click for all spaces")))
             .child(
               div()
                 .id("collapse")
