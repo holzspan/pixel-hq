@@ -30,6 +30,7 @@ const PIXEL_HQ_FILES = [
   "mods/company-agents/mod.json",
   "mods/company-agents/opencode-hp/server.ts",
   "mods/company-agents/opencode-hp/tui.tsx",
+  "mods/company-agents/office.js",
   "mods/company-agents/opencode-status.js",
   "mods/company-agents/pin-off.svg",
   "mods/company-agents/pin.svg",
