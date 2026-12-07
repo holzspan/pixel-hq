@@ -133,7 +133,7 @@ Herdr không biết context của agent đầy bao nhiêu, nên mỗi agent có 
 
 ## Làm việc nhóm không giẫm chân nhau
 
-- **Mỗi tầng một văn phòng.** Mỗi space là một văn phòng riêng: các bàn chỉ hiện agent của space bạn đang xem (các tầng khác có thẻ riêng).
+- **Mỗi tuyến một văn phòng.** Mỗi máy (tuyến tàu) là một văn phòng riêng: mọi agent làm việc trên máy của space bạn đang xem đều ngồi ở đây, dù làm ở space nào, và dưới bảng tên mỗi bàn có một nhãn nhỏ màu của space cho biết agent đó làm ở space (ga) nào. Nút **All lines** trên header gom agent của mọi máy vào một văn phòng; đặt `"props": { "officeBy": "station" }` để quay lại kiểu mỗi space một văn phòng.
 - **Branch trên mọi biển tên.** Dưới tên mỗi bàn là branch mà agent đang ở, kèm biểu tượng git-branch nhỏ.
 - **Cảnh báo đụng nhau.** Cứ vài giây Pixel HQ hỏi git xem mỗi bàn đã sửa gì. Nếu hai worktree của cùng một repo cùng sửa một file, hai pet đều có tia sét đỏ và thẻ đỏ `clash: file`, và một đường tia lửa chấm nối hai bàn lại. Nếu hai agent cùng làm việc trong một thư mục tại cùng lúc, chúng có thẻ vàng `same folder`.
 - **Thuê staff trong worktree riêng.** Dấu **+** ở tiêu đề mở một form nhỏ: tên ticket (ví dụ `UC-1234`), thư mục repo và agent nào sẽ chạy. Pixel HQ chạy `git worktree add -b UC-1234 <repo>/../.worktrees/<repo>-UC-1234` (hoặc dùng lại branch nếu đã có) và mở agent ở đó như một tab mới của space hiện tại, nên hai staff không bao giờ dùng chung một cây làm việc. Worktree không bị xóa khi staff rời đi; dọn bằng `git worktree remove`. Nếu thư mục là workspace chứa nhiều repo, form sẽ cho bạn biết có những repo nào để bạn gõ đường dẫn một repo.
